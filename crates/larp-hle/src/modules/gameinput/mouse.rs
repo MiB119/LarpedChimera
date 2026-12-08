@@ -34,8 +34,15 @@ mod pad_cursor;
 
 #[cfg(windows)]
 pub(super) fn on_controller_gesture() {
-    if controls_mode() == ControlsMode::Auto && mnk_enabled() {
+    if controls_mode() == ControlsMode::Auto && mnk_enabled() && !crate::settings::is_open() {
         pad_cursor::queue(raw_input_hwnd());
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn on_settings_opened() {
+    if controls_mode() == ControlsMode::Auto && mnk_enabled() {
+        pad_cursor::queue_settings_opened(raw_input_hwnd());
     }
 }
 
@@ -2215,6 +2222,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    RestoreSettingsCursor(usize),
 }
 
 #[cfg(all(windows, test))]
@@ -2630,7 +2638,7 @@ pub fn handle_window_message(
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return true;
         }
-        return false;
+        return message == pad_cursor::SETTINGS_OPENED;
     }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
@@ -2666,6 +2674,14 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
     }
+
+    if message == pad_cursor::SETTINGS_OPENED {
+        if menu_open && controls_mode() == ControlsMode::Auto {
+            pad_cursor::restore_for_settings(hwnd);
+        }
+        return true;
+    }
+
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && owns_capture(target) {
@@ -4712,6 +4728,36 @@ mod tests {
             std::path::Path::new("settings.ini"),
         );
         assert_eq!(got, vec![PathBuf::from("controls.ini")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opening_settings_restores_the_stationary_pointer_after_releasing_capture() {
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let target = 0x1001;
+        let hwnd = target as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        MockOsGuard::take_ops();
+
+        crate::settings::set_menu_open_for_test(true);
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(
+            MockOsGuard::take_ops(),
+            vec![
+                MockOsOp::Unclip,
+                MockOsOp::ShowCursor,
+                MockOsOp::RestoreSettingsCursor(target),
+            ],
+        );
+
+        crate::settings::set_menu_open_for_test(false);
+        assert!(handle_window_message(hwnd, pad_cursor::SETTINGS_OPENED, 0, 0));
+        assert!(MockOsGuard::take_ops().is_empty());
     }
 
     #[cfg(windows)]
