@@ -824,6 +824,11 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    /// DLSS-G said it can do Dynamic Multi Frame Generation here
+    /// (`bIsDynamicMFGSupported`), and it has not refused the mode since.
+    dynamic_supported: bool,
+    /// The dynamic mode is what is set now ([`dynamic_target`]).
+    dynamic: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -925,6 +930,32 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
 }
 
+/// `LARP_FG_DYNAMIC`: Dynamic Multi Frame Generation in place of a fixed
+/// multiplier, where DLSS-G supports it (`DLSSGMode::eDynamic`: RTX 50,
+/// driver 595.41 or later, D3D12). The value is the frame rate shown that
+/// DLSS-G aims for, `30` to `1000`; `auto`, `on`, `1` or `0` for the
+/// display's refresh rate. DLSS-G then picks the frames generated to each
+/// of the title's from moment to moment, and the multiplier of the menu is
+/// only on or off. Unset, or where it is not supported: the fixed multiplier.
+fn dynamic_target() -> Option<f32> {
+    static TARGET: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let value = std::env::var("LARP_FG_DYNAMIC").ok()?;
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "" | "off" | "no" | "false" => None,
+            "auto" | "on" | "yes" | "true" | "0" | "1" => Some(0.0),
+            n => match n.parse::<f32>() {
+                Ok(fps) if (30.0..=1000.0).contains(&fps) => Some(fps),
+                _ => {
+                    tracing::warn!(value = n, "LARP_FG_DYNAMIC: not auto or a frame rate from 30 to 1000; ignored");
+                    None
+                }
+            },
+        }
+    })
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -943,6 +974,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        state.dynamic_supported = code == 0 && s.is_dynamic_mfg_supported == abi::TRUE;
+        if let Some(target) = dynamic_target() {
+            tracing::info!(
+                supported = state.dynamic_supported,
+                target_fps = target,
+                "Streamline: Dynamic Multi Frame Generation asked for (LARP_FG_DYNAMIC; target 0 is the display's refresh rate)"
+            );
+        }
     } else if on && state.native_most != 0 && !state.stepped_down {
         let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
         if refreshed != state.most {
@@ -956,9 +995,15 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
+    let try_set_as = |enable: bool, gen_count: u32, dynamic: Option<f32>| -> i32 {
+        let mode = match (enable, dynamic) {
+            (false, _) => abi::DLSSG_OFF,
+            (true, Some(_)) => abi::DLSSG_DYNAMIC,
+            (true, None) => abi::DLSSG_ON,
+        };
+        let mut options = abi::DlssgOptions::new(mode);
         options.num_frames_to_generate = gen_count.max(1);
+        options.dynamic_target_frame_rate = dynamic.unwrap_or(0.0);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers();
         options.color_width = size[0];
@@ -967,8 +1012,27 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
+    let try_set = |enable: bool, gen_count: u32| try_set_as(enable, gen_count, None);
     let was_on = state.on;
-    let code = try_set(on, generated);
+    // The dynamic mode first where it is asked for and supported: the count
+    // given is ignored by it. Refused, the fixed multiplier is set as before
+    // and the mode is not tried again.
+    let dynamic = if on && state.dynamic_supported { dynamic_target() } else { None };
+    let mut code = try_set_as(on, generated, dynamic);
+    state.dynamic = dynamic.is_some() && (code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM);
+    if dynamic.is_some() {
+        tracing::info!(
+            set = state.dynamic,
+            target_fps = dynamic.unwrap_or(0.0),
+            code,
+            result = abi::result_name(code),
+            "Streamline: Dynamic Multi Frame Generation"
+        );
+        if !state.dynamic {
+            state.dynamic_supported = false;
+            code = try_set(on, generated);
+        }
+    }
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
@@ -1092,6 +1156,7 @@ pub(crate) fn status() -> Option<String> {
     }
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let mut said = match state.as_ref() {
+        Some(s) if s.on && s.dynamic => format!("DLSS-G through Streamline: dynamic (shown {}x).", FG_PER.load(Relaxed)),
         Some(s) if s.on => format!("DLSS-G through Streamline: {}x (shown {}x).", s.generated + 1, FG_PER.load(Relaxed)),
         _ => "DLSS-G through Streamline: off (on at the next frame with the upscaler's inputs).".to_owned(),
     };
