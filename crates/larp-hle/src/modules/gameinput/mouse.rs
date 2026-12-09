@@ -33,18 +33,7 @@ use super::{
 mod pad_cursor;
 
 #[cfg(windows)]
-pub(super) fn on_controller_gesture() {
-    if controls_mode() == ControlsMode::Auto && mnk_enabled() && !crate::settings::is_open() {
-        pad_cursor::queue(raw_input_hwnd());
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn on_settings_opened() {
-    if controls_mode() == ControlsMode::Auto && mnk_enabled() {
-        pad_cursor::queue_settings_opened(raw_input_hwnd());
-    }
-}
+pub(crate) use pad_cursor::{on_controller_gesture, on_settings_opened};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
@@ -2633,12 +2622,8 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
-        let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
-        if should_hide_pad_cursor(message, lparam, foreground) {
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
-            return true;
-        }
-        return message == pad_cursor::SETTINGS_OPENED;
+        return message == pad_cursor::SETTINGS_OPENED
+            || pad_cursor::hide_client_cursor(hwnd, message, lparam);
     }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
