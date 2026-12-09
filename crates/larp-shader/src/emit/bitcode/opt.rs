@@ -37,9 +37,14 @@
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //!
+//! - [`WIDE`]: contiguous non-overlapping scalar raw-buffer SRV loads within a
+//!   block and write-free memory region (up to 4 dwords) are coalesced into a
+//!   single wide `rawBufferLoad` at the earliest load in the run.
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 use super::{
@@ -66,8 +71,11 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Coalesce contiguous scalar raw-buffer SRV loads (up to 4 dwords) within a
+/// block and write-free region.
+pub const WIDE: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | WIDE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -457,7 +465,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | WIDE) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
@@ -489,9 +497,21 @@ impl Module {
                 } else if changed {
                     dead_clean = false;
                 }
+                if passes & WIDE != 0 {
+                    let coalesced = self.coalesce_raw_loads(effects);
+                    if coalesced {
+                        dead_clean = false;
+                    }
+                    changed |= coalesced;
+                }
                 if !changed {
                     break;
                 }
+            }
+        } else if passes & WIDE != 0 {
+            let effects = effects.as_deref().expect("effects computed");
+            if self.coalesce_raw_loads(effects) {
+                dead_clean = false;
             }
         }
         if passes & DEAD != 0 {
@@ -1049,6 +1069,527 @@ impl Module {
             Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
         };
         binding().unwrap_or(false)
+    }
+
+    /// For a raw-buffer SRV `dx.op.rawBufferLoad.*` (`ResourceProperties` kind
+    /// `11`), returns `(func, args, source_handle)` from `annotateHandle`.
+    fn raw_srv_load(
+        &self,
+        i: u32,
+        raw_load_fn: &[bool],
+        annotate_fn: Option<u32>,
+    ) -> Option<(u32, &[V], V)> {
+        let annotate_target = annotate_fn?;
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !raw_load_fn[*f as usize] {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if *annotate != annotate_target {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        // RawBuffer SRV, no UAV/coherent/ROV flags.
+        let src = *a.get(1)?;
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then_some((*f, args.as_slice(), src))
+    }
+
+    /// Sound upper bound for an unsigned 32-bit value, without assuming any
+    /// host wave size or buffer size.
+    fn u32_upper_bound(&self, v: V, binary_i32_fn: Option<u32>, depth: u32) -> u32 {
+        if let Some((32, k)) = self.int_k(v) {
+            return k as u32;
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let V::Inst(id) = v else {
+            return u32::MAX;
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(Bin::And, a, b) => self
+                .u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                .min(self.u32_upper_bound(*b, binary_i32_fn, depth - 1)),
+            Op::Bin(Bin::LShr, a, b) => match self.int_k(*b) {
+                Some((_, s)) if s < 32 => {
+                    self.u32_upper_bound(*a, binary_i32_fn, depth - 1) >> (s as u32)
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Shl, a, b) => match self.int_k(*b) {
+                Some((_, s)) if s < 32 => {
+                    let s = s as u32;
+                    let ub = self.u32_upper_bound(*a, binary_i32_fn, depth - 1);
+                    if ub <= (u32::MAX >> s) {
+                        ub << s
+                    } else {
+                        u32::MAX
+                    }
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::UDiv, a, b) => match self.int_k(*b) {
+                Some((_, d)) if d > 0 => {
+                    self.u32_upper_bound(*a, binary_i32_fn, depth - 1) / (d as u32)
+                }
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::URem, a, b) => match self.int_k(*b) {
+                Some((_, d)) if d > 0 => self
+                    .u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                    .min((d as u32) - 1),
+                _ => u32::MAX,
+            },
+            Op::Bin(Bin::Add, a, b) | Op::Bin(Bin::Or, a, b) => self
+                .u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                .checked_add(self.u32_upper_bound(*b, binary_i32_fn, depth - 1))
+                .unwrap_or(u32::MAX),
+            Op::Bin(Bin::Mul, a, b) => self
+                .u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                .checked_mul(self.u32_upper_bound(*b, binary_i32_fn, depth - 1))
+                .unwrap_or(u32::MAX),
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(bits) if bits < 32 => ((1u64 << bits) - 1) as u32,
+                _ => u32::MAX,
+            },
+            Op::Select(_, t, f) => self
+                .u32_upper_bound(*t, binary_i32_fn, depth - 1)
+                .max(self.u32_upper_bound(*f, binary_i32_fn, depth - 1)),
+            Op::Call(f, args) if Some(*f) == binary_i32_fn => match args.as_slice() {
+                // `dx.op.binary.i32` opcode 40 = UMin, 39 = UMax.
+                [op, a, b] if self.int_k(*op) == Some((32, 40)) => self
+                    .u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                    .min(self.u32_upper_bound(*b, binary_i32_fn, depth - 1)),
+                [op, a, b] if self.int_k(*op) == Some((32, 39)) => self
+                    .u32_upper_bound(*a, binary_i32_fn, depth - 1)
+                    .max(self.u32_upper_bound(*b, binary_i32_fn, depth - 1)),
+                _ => u32::MAX,
+            },
+            _ => u32::MAX,
+        }
+    }
+
+    /// Decomposes a raw-buffer byte address into `(base, offset, clamp_limit)`.
+    /// Unwraps `dx.op.binary.i32(40 /* UMin */, inner, limit)` emitted by
+    /// `Shader::op` when `inner` is a constant or provably `<= limit` for all
+    /// inputs.
+    fn raw_addr_base_offset(
+        &self,
+        mut v: V,
+        binary_i32_fn: Option<u32>,
+    ) -> Option<(Option<V>, u32, Option<u32>)> {
+        let mut limit: Option<u32> = None;
+        if let Some(bin_fn) = binary_i32_fn
+            && let V::Inst(id) = v
+            && let Op::Call(f, args) = &self.insts[id as usize].op
+            && *f == bin_fn
+            && let [op, a, b] = args.as_slice()
+            && self.int_k(*op) == Some((32, 40))
+        {
+            match (self.int_k(*a), self.int_k(*b)) {
+                (Some((32, ka)), Some((32, kb))) => {
+                    let (ka, kb) = (ka as u32, kb as u32);
+                    return Some((None, ka.min(kb), Some(ka.max(kb))));
+                }
+                (_, Some((32, lim))) => {
+                    let lim = lim as u32;
+                    if self.u32_upper_bound(*a, binary_i32_fn, 6) <= lim {
+                        v = *a;
+                        limit = Some(lim);
+                    } else {
+                        return Some((Some(v), 0, Some(lim)));
+                    }
+                }
+                (Some((32, lim)), _) => {
+                    let lim = lim as u32;
+                    if self.u32_upper_bound(*b, binary_i32_fn, 6) <= lim {
+                        v = *b;
+                        limit = Some(lim);
+                    } else {
+                        return Some((Some(v), 0, Some(lim)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut total_off: u32 = 0;
+        for _ in 0..4 {
+            if let Some((32, k)) = self.int_k(v) {
+                let off = total_off.checked_add(k as u32)?;
+                return Some((None, off, limit));
+            }
+            let V::Inst(id) = v else {
+                break;
+            };
+            match &self.insts[id as usize].op {
+                Op::Bin(Bin::Add, a, b) => {
+                    let (next_v, k) = if let Some((32, k)) = self.int_k(*b) {
+                        (*a, k as u32)
+                    } else if let Some((32, k)) = self.int_k(*a) {
+                        (*b, k as u32)
+                    } else {
+                        break;
+                    };
+                    let Some(sum) = total_off.checked_add(k) else {
+                        break;
+                    };
+                    total_off = sum;
+                    v = next_v;
+                }
+                Op::Bin(Bin::Or, a, b) => {
+                    let (next_v, k) = if let Some((32, k)) = self.int_k(*b) {
+                        (*a, k as u32)
+                    } else if let Some((32, k)) = self.int_k(*a) {
+                        (*b, k as u32)
+                    } else {
+                        break;
+                    };
+                    if k == 0 || self.low_zero_bits(next_v) >= (32 - k.leading_zeros()) {
+                        let Some(sum) = total_off.checked_add(k) else {
+                            break;
+                        };
+                        total_off = sum;
+                        v = next_v;
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        Some((Some(v), total_off, limit))
+    }
+
+    fn low_zero_bits(&self, v: V) -> u32 {
+        if let Some((32, k)) = self.int_k(v) {
+            return (k as u32).trailing_zeros();
+        }
+        let V::Inst(id) = v else {
+            return 0;
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(Bin::Shl, _, s) => self.int_k(*s).map_or(0, |(_, k)| k.min(32) as u32),
+            Op::Bin(Bin::Mul | Bin::And, a, b) => {
+                let za = self.int_k(*a).map_or(0, |(_, k)| (k as u32).trailing_zeros());
+                let zb = self.int_k(*b).map_or(0, |(_, k)| (k as u32).trailing_zeros());
+                za.max(zb)
+            }
+            _ => 0,
+        }
+    }
+
+    /// [`WIDE`]: merges contiguous non-overlapping raw-buffer SRV `rawBufferLoad`
+    /// calls in the same block and write-free region (up to 4 dwords,
+    /// `mask = 1/3/7`) into a single wide load placed at the earliest load in the run.
+    fn coalesce_raw_loads(&mut self, effects: &[Effect]) -> bool {
+        let mut raw_load_fn = Vec::with_capacity(self.funcs.len());
+        let mut has_raw_load = false;
+        let mut annotate_fn = None;
+        let mut binary_i32_fn = None;
+        for (idx, f) in self.funcs.iter().enumerate() {
+            let name = f.name.as_str();
+            let is_raw = name.starts_with("dx.op.rawBufferLoad.");
+            has_raw_load |= is_raw;
+            raw_load_fn.push(is_raw);
+            if name == "dx.op.annotateHandle" {
+                annotate_fn = Some(idx as u32);
+            } else if name == "dx.op.binary.i32" {
+                binary_i32_fn = Some(idx as u32);
+            }
+        }
+        if !has_raw_load || annotate_fn.is_none() {
+            return false;
+        }
+        let mut narrow_count = 0usize;
+        'scan: for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Some((_, args, _)) = self.raw_srv_load(id, &raw_load_fn, annotate_fn)
+                    && let [_, _, _, elem_off, mask_v, align_v] = args
+                    && matches!(
+                        elem_off,
+                        V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
+                    )
+                    && self.int_k(*align_v) == Some((32, 4))
+                    && matches!(self.int_k(*mask_v), Some((8, 1 | 3 | 7)))
+                {
+                    narrow_count += 1;
+                    if narrow_count >= 2 {
+                        break 'scan;
+                    }
+                }
+            }
+        }
+        if narrow_count < 2 {
+            return false;
+        }
+        let mut repl_extract: FxHashMap<(u32, u32), (V, u32)> = FxHashMap::default();
+        let mut only_extract_uses = vec![true; self.insts.len()];
+        for blk in &self.blocks {
+            for &p in &blk.phis {
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(id) = v {
+                        only_extract_uses[id as usize] = false;
+                    }
+                });
+            }
+            for &id in &blk.body {
+                if matches!(self.insts[id as usize].op, Op::Extract(V::Inst(_), 0..=3)) {
+                    continue;
+                }
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(src) = v {
+                        only_extract_uses[src as usize] = false;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(id), _, _)) = blk.term {
+                only_extract_uses[id as usize] = false;
+            }
+        }
+        let i32_ty = self.int(32);
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        let mut def_pos = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                def_block[p as usize] = b;
+            }
+            for (pos, &id) in blk.body.iter().enumerate() {
+                def_block[id as usize] = b;
+                def_pos[id as usize] = pos;
+            }
+        }
+        let is_before = |v: V, b: usize, pos: usize| -> bool {
+            let V::Inst(id) = v else {
+                return true;
+            };
+            (id as usize) < def_block.len()
+                && (def_block[id as usize] != b || def_pos[id as usize] < pos)
+        };
+
+        #[derive(Clone, Copy)]
+        struct Candidate {
+            pos: usize,
+            inst: u32,
+            handle: V,
+            base: Option<V>,
+            off: u32,
+            limit: Option<u32>,
+            width: u32,
+            addr: V,
+        }
+
+        let mut any_changed = false;
+        let num_blocks = self.blocks.len();
+        for b in 0..num_blocks {
+            let body_len = self.blocks[b].body.len();
+            let mut region_id = 0usize;
+            let mut by_key: BTreeMap<(usize, V, Option<V>, u32), Vec<Candidate>> = BTreeMap::new();
+            for pos in 0..body_len {
+                let id = self.blocks[b].body[pos];
+                if self.class(effects, id) == Effect::Writes {
+                    region_id += 1;
+                    continue;
+                }
+                let Some((f, args, _)) = self.raw_srv_load(id, &raw_load_fn, annotate_fn) else {
+                    continue;
+                };
+                if !only_extract_uses[id as usize] {
+                    continue;
+                }
+                let [_, handle, index, elem_off, mask_v, align_v] = args else {
+                    continue;
+                };
+                if !matches!(
+                    elem_off,
+                    V::Const(c) if matches!(self.consts[*c as usize].1, Const::Undef)
+                ) {
+                    continue;
+                }
+                if self.int_k(*align_v) != Some((32, 4)) {
+                    continue;
+                }
+                let Some((8, mask_bits)) = self.int_k(*mask_v) else {
+                    continue;
+                };
+                let width = match mask_bits {
+                    1 => 1,
+                    3 => 2,
+                    7 => 3,
+                    _ => continue,
+                };
+                let Some((base, off, limit)) = self.raw_addr_base_offset(*index, binary_i32_fn)
+                else {
+                    continue;
+                };
+                if base.is_some() && off >= 0x1000_0000 {
+                    continue;
+                }
+                by_key
+                    .entry((region_id, *handle, base, f))
+                    .or_default()
+                    .push(Candidate {
+                        pos,
+                        inst: id,
+                        handle: *handle,
+                        base,
+                        off,
+                        limit,
+                        width,
+                        addr: *index,
+                    });
+            }
+            if by_key.is_empty() {
+                continue;
+            }
+            let mut removed = vec![false; body_len];
+            let mut insertions: Vec<(usize, u32)> = Vec::new();
+            for (_, mut cands) in by_key {
+                if cands.len() < 2 {
+                    continue;
+                }
+                cands.sort_by_key(|c| (c.off, c.pos));
+                let mut i = 0;
+                while i < cands.len() {
+                    let run_start = cands[i].off;
+                    let Some(mut cur_end) = run_start.checked_add(4 * cands[i].width) else {
+                        i += 1;
+                        continue;
+                    };
+                    let mut run = vec![cands[i]];
+                    let mut j = i + 1;
+                    while j < cands.len() && cur_end - run_start < 16 {
+                        if let Some(new_end) = cands[j].off.checked_add(4 * cands[j].width)
+                            && (cands[j].off == cur_end
+                                || cur_end.checked_add(4) == Some(cands[j].off))
+                            && new_end - run_start <= 16
+                        {
+                            cur_end = new_end;
+                            run.push(cands[j]);
+                            j += 1;
+                        } else if cands[j].off < cur_end {
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let total_dwords = (cur_end - run_start) / 4;
+                    i = if run.len() >= 2 { j } else { i + 1 };
+                    if run.len() < 2 {
+                        continue;
+                    }
+                    let first_pos = run.iter().map(|c| c.pos).min().unwrap();
+                    let min_cand = run[0];
+                    if !is_before(min_cand.handle, b, first_pos) {
+                        continue;
+                    }
+                    let max_lim = run.iter().filter_map(|c| c.limit).min().unwrap_or(u32::MAX);
+                    if let Some(base) = min_cand.base {
+                        if !is_before(base, b, first_pos) {
+                            continue;
+                        }
+                        // Ensure `base + [run_start .. cur_end)` can neither wrap u32
+                        // nor cross any unwrapped UMin clamp bound.
+                        let ub = self.u32_upper_bound(base, binary_i32_fn, 6);
+                        if !ub.checked_add(cur_end - 4).is_some_and(|hi| hi <= max_lim)
+                            || ub.checked_add(cur_end - 1).is_none()
+                        {
+                            continue;
+                        }
+                    } else if cur_end - 4 > max_lim {
+                        continue;
+                    }
+                    let wide_mask = self.i8(((1u32 << total_dwords) - 1) as u8);
+                    let wide_addr = if min_cand.base.is_none() {
+                        self.i32(min_cand.off)
+                    } else if is_before(min_cand.addr, b, first_pos) {
+                        min_cand.addr
+                    } else if let Some(base) = min_cand.base {
+                        if min_cand.off == 0 {
+                            base
+                        } else {
+                            let off_c = self.i32(min_cand.off);
+                            let add_id = self.insts.len() as u32;
+                            self.insts.push(Inst {
+                                ty: i32_ty,
+                                op: Op::Bin(Bin::Add, base, off_c),
+                            });
+                            insertions.push((first_pos, add_id));
+                            V::Inst(add_id)
+                        }
+                    } else {
+                        continue;
+                    };
+
+                    if let Op::Call(_, ref mut args) = self.insts[min_cand.inst as usize].op {
+                        args[2] = wide_addr;
+                        args[4] = wide_mask;
+                    }
+                    if min_cand.pos != first_pos {
+                        removed[min_cand.pos] = true;
+                        insertions.push((first_pos, min_cand.inst));
+                    }
+                    let wide_v = V::Inst(min_cand.inst);
+                    for c in &run {
+                        let lane_base = (c.off - run_start) / 4;
+                        if c.inst != min_cand.inst {
+                            removed[c.pos] = true;
+                        }
+                        for k in 0..c.width {
+                            let dst_lane = lane_base + k;
+                            if !(c.inst == min_cand.inst && dst_lane == k) {
+                                repl_extract.insert((c.inst, k), (wide_v, dst_lane));
+                            }
+                        }
+                    }
+                    any_changed = true;
+                }
+            }
+            if !removed.iter().any(|&r| r) && insertions.is_empty() {
+                continue;
+            }
+            insertions.sort_by_key(|&(pos, _)| pos);
+            let old_body = std::mem::take(&mut self.blocks[b].body);
+            let mut new_body = Vec::with_capacity(old_body.len() + insertions.len());
+            let mut ins_it = insertions.into_iter().peekable();
+            for (pos, id) in old_body.into_iter().enumerate() {
+                while let Some(&(ins_pos, ins_id)) = ins_it.peek()
+                    && ins_pos == pos
+                {
+                    new_body.push(ins_id);
+                    ins_it.next();
+                }
+                if !removed[pos] {
+                    new_body.push(id);
+                }
+            }
+            for (_, ins_id) in ins_it {
+                new_body.push(ins_id);
+            }
+            self.blocks[b].body = new_body;
+        }
+        if !repl_extract.is_empty() {
+            for inst in &mut self.insts {
+                if let Op::Extract(V::Inst(src), k) = inst.op
+                    && let Some(&(new_v, new_k)) = repl_extract.get(&(src, k))
+                {
+                    inst.op = Op::Extract(new_v, new_k);
+                }
+            }
+        }
+        any_changed
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
@@ -3222,7 +3763,7 @@ mod tests {
 
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, FIRST, 0] {
+        for flag in [DEAD, FOLD, FIRST, WIDE, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();
@@ -3810,5 +4351,292 @@ mod tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+    }
+
+    #[test]
+    fn contiguous_scalar_raw_srv_loads_coalesce_unless_separated_by_write() {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let raw_x = m.call(b, reads, vec![k0, k0]);
+        let raw_y = m.call(b, reads, vec![k1, k0]);
+        let bound_mask = m.i32(0x0fff_fff0);
+        let x = m.bin(b, Bin::And, raw_x, bound_mask);
+        let y = m.bin(b, Bin::And, raw_y, bound_mask);
+
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ret_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(ret_ty, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        let load = m.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+
+        let zero = m.i32(0);
+        let srv_kind = m.i8(0);
+        let bind = m.aggregate(bind_ty, &[zero, zero, zero, srv_kind]);
+        let eleven = m.i32(11);
+        let props = m.aggregate(props_ty, &[eleven, zero]);
+        let op_create = m.i32(217);
+        let op_ann = m.i32(216);
+        let op_load = m.i32(139);
+        let undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+        let non_unif = m.bool(false);
+        let raw_h = m.call(b, create, vec![op_create, bind, zero, non_unif]);
+        let h = m.call(b, annotate, vec![op_ann, raw_h, props]);
+
+        // Out-of-order base offsets (x + 12, x + 0, x + 8, x + 4) coalesce to one mask=15 load.
+        let o12 = m.i32(12);
+        let o8 = m.i32(8);
+        let o4 = m.i32(4);
+        let a12 = m.bin(b, Bin::Add, x, o12);
+        let l12 = m.call(b, load, vec![op_load, h, a12, undef, mask1, align4]);
+        let l0 = m.call(b, load, vec![op_load, h, x, undef, mask1, align4]);
+        let a8 = m.bin(b, Bin::Add, x, o8);
+        let l8 = m.call(b, load, vec![op_load, h, a8, undef, mask1, align4]);
+        let a4 = m.bin(b, Bin::Add, x, o4);
+        let l4 = m.call(b, load, vec![op_load, h, a4, undef, mask1, align4]);
+        let e12 = m.extract(b, l12, 0);
+        let e0 = m.extract(b, l0, 0);
+        let e8 = m.extract(b, l8, 0);
+        let e4 = m.extract(b, l4, 0);
+        let v12 = m.cast(b, Cast::Bitcast, e12, i32t);
+        let v0 = m.cast(b, Cast::Bitcast, e0, i32t);
+        let v8 = m.cast(b, Cast::Bitcast, e8, i32t);
+        let v4 = m.cast(b, Cast::Bitcast, e4, i32t);
+        m.call(b, writes, vec![v0, v4]);
+        m.call(b, writes, vec![v8, v12]);
+
+        // Constant offsets separated by a write stay two separate loads.
+        let c0 = m.i32(64);
+        let c4 = m.i32(68);
+        let lc0 = m.call(b, load, vec![op_load, h, c0, undef, mask1, align4]);
+        m.call(b, writes, vec![x, y]);
+        let lc4 = m.call(b, load, vec![op_load, h, c4, undef, mask1, align4]);
+        let ec0 = m.extract(b, lc0, 0);
+        let ec4 = m.extract(b, lc4, 0);
+        let vc0 = m.cast(b, Cast::Bitcast, ec0, i32t);
+        let vc4 = m.cast(b, Cast::Bitcast, ec4, i32t);
+        m.call(b, writes, vec![vc0, vc4]);
+
+        // Loads separated by a 1-dword gap (y + 16, y + 24) merge into mask=7 (lanes 0 and 2).
+        let o16 = m.i32(16);
+        let o24 = m.i32(24);
+        let g16 = m.bin(b, Bin::Add, y, o16);
+        let g24 = m.bin(b, Bin::Add, y, o24);
+        let lg16 = m.call(b, load, vec![op_load, h, g16, undef, mask1, align4]);
+        let lg24 = m.call(b, load, vec![op_load, h, g24, undef, mask1, align4]);
+        let eg16 = m.extract(b, lg16, 0);
+        let eg24 = m.extract(b, lg24, 0);
+        let vg16 = m.cast(b, Cast::Bitcast, eg16, i32t);
+        let vg24 = m.cast(b, Cast::Bitcast, eg24, i32t);
+        m.call(b, writes, vec![vg16, vg24]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(WIDE | DEAD | FOLD | REUSE);
+
+        let raw_loads: Vec<_> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" => {
+                    Some((args[2], m.int_k(args[4]).unwrap().1))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(raw_loads, vec![(x, 15), (c0, 1), (c4, 1), (g16, 7)]);
+        let lanes: Vec<_> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match m.insts[id as usize].op {
+                Op::Extract(V::Inst(_), lane) => Some(lane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lanes, vec![3, 0, 2, 1, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn coalesce_raw_loads_handles_offsets_near_u32_max_without_overflow() {
+        let Kit { mut m, b, writes, .. } = kit();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let ret_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = m.function("dx.op.createHandleFromBinding", create_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(ret_ty, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        let load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+
+        let zero = m.i32(0);
+        let srv_kind = m.i8(0);
+        let bind = m.aggregate(bind_ty, &[zero, zero, zero, srv_kind]);
+        let eleven = m.i32(11);
+        let props = m.aggregate(props_ty, &[eleven, zero]);
+        let op_create = m.i32(217);
+        let op_ann = m.i32(216);
+        let non_unif = m.bool(false);
+        let raw_h = m.call(b, create, vec![op_create, bind, zero, non_unif]);
+        let h = m.call(b, annotate, vec![op_ann, raw_h, props]);
+
+        let op_load = m.i32(139);
+        let undef = m.undef(i32t);
+        let mask1 = m.i8(1);
+        let align4 = m.i32(4);
+
+        // `u32::MAX - 11` (0xFFFFFFF4) + `u32::MAX - 7` (0xFFFFFFF8) merge into one
+        // 2-dword load ending at `u32::MAX - 3` (0xFFFFFFFC); `u32::MAX - 3` then
+        // hits `cur_end.checked_add(4)` without overflowing u32 and stays separate.
+        let off_a = m.i32(u32::MAX - 11);
+        let off_b = m.i32(u32::MAX - 7);
+        let off_c = m.i32(u32::MAX - 3);
+        let ra = m.call(b, load, vec![op_load, h, off_a, undef, mask1, align4]);
+        let rb = m.call(b, load, vec![op_load, h, off_b, undef, mask1, align4]);
+        let rc = m.call(b, load, vec![op_load, h, off_c, undef, mask1, align4]);
+        let va = m.extract(b, ra, 0);
+        let vb = m.extract(b, rb, 0);
+        let vc = m.extract(b, rc, 0);
+        let sum = m.bin(b, Bin::Add, va, vb);
+        let out = m.bin(b, Bin::Add, sum, vc);
+        m.call(b, writes, vec![out, zero]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(WIDE);
+        let loads: Vec<_> = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(f, args) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32" => {
+                    Some((id, args.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            loads.len(),
+            2,
+            "first two loads should coalesce while u32::MAX - 3 stops without overflow: {loads:?}"
+        );
+        m.optimise(ALL);
+    }
+
+    #[test]
+    fn coalesce_raw_loads_unwraps_bounded_umin_and_rejects_unbounded_or_misaligned() {
+        use crate::emit::shader::Shader;
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let undef = s.m.undef(s.t.i32);
+        let mask1 = s.m.i8(1);
+        let align4 = s.m.i32(4);
+        let res_ret = s.t.res_ret;
+        let i32t = s.t.i32;
+
+        // 1. Out-of-order constant offsets through `Shader::op` (wrapped in
+        // `dx.op.binary.i32(40 /* UMin */, off, 0x7fff_ffc0)`) coalesce into one
+        // 4-dword load at constant offset 0.
+        let mut const_vals = Vec::new();
+        for byte_off in [12u32, 0, 8, 4] {
+            let off = s.m.i32(byte_off);
+            let ld = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask1, align4]);
+            let f = s.m.extract(b, ld, 0);
+            const_vals.push(s.m.cast(b, Cast::Bitcast, f, i32t));
+        }
+
+        // 2. Provably bounded dynamic base (`(dyn_raw & 0x00ff_fff0) + 0/4`)
+        // through `Shader::op` unwraps the UMin clamp and coalesces into mask=3.
+        let dyn_raw = const_vals[0];
+        let bmask = s.m.i32(0x00ff_fff0);
+        let bounded = s.m.bin(b, Bin::And, dyn_raw, bmask);
+        let k4 = s.m.i32(4);
+        let b_plus4 = s.m.bin(b, Bin::Add, bounded, k4);
+        let lb0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, bounded, undef, mask1, align4]);
+        let lb4 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, b_plus4, undef, mask1, align4]);
+        let fb0 = s.m.extract(b, lb0, 0);
+        let fb4 = s.m.extract(b, lb4, 0);
+        let vb0 = s.m.cast(b, Cast::Bitcast, fb0, i32t);
+        let vb4 = s.m.cast(b, Cast::Bitcast, fb4, i32t);
+
+        // 3. Unbounded dynamic base (`dyn_raw + 0`, `dyn_raw + 4`) through
+        // `Shader::op` must stay two loads because `dyn_raw = 0xffff_fffc` wraps.
+        let u_plus4 = s.m.bin(b, Bin::Add, dyn_raw, k4);
+        let lu0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, dyn_raw, undef, mask1, align4]);
+        let lu4 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, u_plus4, undef, mask1, align4]);
+        let fu0 = s.m.extract(b, lu0, 0);
+        let fu4 = s.m.extract(b, lu4, 0);
+        let vu0 = s.m.cast(b, Cast::Bitcast, fu0, i32t);
+        let vu4 = s.m.cast(b, Cast::Bitcast, fu4, i32t);
+
+        // 4. Misaligned constant offsets (`100` and `106`) must NOT coalesce.
+        let m0 = s.m.i32(100);
+        let m6 = s.m.i32(106);
+        let lm0 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, m0, undef, mask1, align4]);
+        let lm6 = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res_ret, 139, &[h_srv, m6, undef, mask1, align4]);
+        let fm0 = s.m.extract(b, lm0, 0);
+        let fm6 = s.m.extract(b, lm6, 0);
+        let vm0 = s.m.cast(b, Cast::Bitcast, fm0, i32t);
+        let vm6 = s.m.cast(b, Cast::Bitcast, fm6, i32t);
+
+        // Store all results so DEAD keeps every load live.
+        let mask15 = s.m.i8(15);
+        let voidt = s.t.void;
+        let z0 = s.m.i32(0);
+        let z16 = s.m.i32(16);
+        let z32 = s.m.i32(32);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, z0, undef, const_vals[0], const_vals[1], const_vals[2], const_vals[3], mask15, align4]);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, z16, undef, vb0, vb4, vu0, vu4, mask15, align4]);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, z32, undef, vm0, vm6, z0, z0, mask15, align4]);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.optimise(WIDE | DEAD | FOLD | REUSE);
+
+        let raw_loads: Vec<_> = s.m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match &s.m.insts[id as usize].op {
+                Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32" => {
+                    Some((s.m.int_k(args[2]).map(|(_, k)| k as u32), s.m.int_k(args[4]).unwrap().1))
+                }
+                _ => None,
+            })
+            .collect();
+        // Expected:
+        // - 1 wide constant load at offset 0 (mask=15)
+        // - 1 wide bounded dynamic load (mask=3)
+        // - 2 separate unbounded dynamic loads (mask=1, mask=1)
+        // - 2 separate misaligned constant loads (mask=1, mask=1)
+        assert_eq!(
+            raw_loads,
+            vec![
+                (Some(0), 15),
+                (None, 3),
+                (None, 1),
+                (None, 1),
+                (None, 1),
+                (None, 1),
+            ]
+        );
+        s.m.write();
     }
 }
