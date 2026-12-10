@@ -250,12 +250,13 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         _ => now,
     };
     if due > now {
-        let coarse = Duration::from_micros(1500);
-        if due - now > coarse {
-            std::thread::sleep(due - now - coarse);
+        // Sleep to 0.25 ms short (std's sleep is a high-resolution timer), then yield: no processor spun before every present.
+        let tail = Duration::from_micros(250);
+        if due - now > tail {
+            std::thread::sleep(due - now - tail);
         }
         while Instant::now() < due {
-            std::hint::spin_loop();
+            std::thread::yield_now();
         }
         WAITED_US.fetch_add(Instant::now().saturating_duration_since(now).as_micros().min(u128::from(u32::MAX)) as u64, Relaxed);
     }
