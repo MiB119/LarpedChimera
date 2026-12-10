@@ -186,6 +186,17 @@ fn held_p90(p90: u32, median: u32) -> u32 {
 /// without frame generation: a player's report on 1.2.4.2).
 static WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `LARP_FRAME_PACING_HOLD=<50..95>`: which of 100 recent frame times smooth pacing holds the frames to (90 unless
+/// set). Lower costs less frame rate and evens the frames out less: the frames slower than it come late.
+fn hold_percent() -> usize {
+    static HOLD: OnceLock<usize> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let hold = std::env::var("LARP_FRAME_PACING_HOLD").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|h| (50..=95).contains(h)).unwrap_or(90);
+        tracing::info!(hold, "frame pacing: the frames are held to this one of 100 recent frame times (LARP_FRAME_PACING_HOLD)");
+        hold
+    })
+}
+
 /// A game frame took `gap` (between its presents): every 120 frames, the
 /// last 120 (but loads and hitches over 250 ms) move the smooth limit.
 fn frame_took(gap: Duration) {
@@ -208,7 +219,7 @@ fn frame_took(gap: Duration) {
     let mut sorted: Vec<u32> = recent.0.iter().copied().collect();
     drop(recent);
     sorted.sort_unstable();
-    let p90 = held_p90(sorted[sorted.len() * 9 / 10], sorted[sorted.len() / 2]);
+    let p90 = held_p90(sorted[(sorted.len() * hold_percent() / 100).min(sorted.len() - 1)], sorted[sorted.len() / 2]);
     let now = SMOOTH_US.load(Relaxed);
     let next = smooth_next(now, p90, looks);
     if next != now {
