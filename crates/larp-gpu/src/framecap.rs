@@ -197,6 +197,22 @@ fn hold_percent() -> usize {
     })
 }
 
+/// The frames a quick release looks at.
+const QUICK_FRAMES: usize = 12;
+
+/// Smooth pacing's limit let go at once: with the limit `now` and the game's last frame times `last`, the new
+/// limit when each of the last [`QUICK_FRAMES`] took under 6 tenths of it (the map or a menu opened over the
+/// world: light frames after heavy ones), else none. Without it the limit fell a fifth every 120 frames, so the
+/// map ran at the world's frame rate for several seconds after it opened (this PC, main-7b6c3f9f+pc7).
+fn quick_release(now: u32, last: &[u32]) -> Option<u32> {
+    if now == 0 || last.len() < QUICK_FRAMES {
+        return None;
+    }
+    let tail = &last[last.len() - QUICK_FRAMES..];
+    let slowest = *tail.iter().max()?;
+    (f64::from(slowest) < f64::from(now) * 0.6).then(|| (f64::from(slowest) * 1.03) as u32)
+}
+
 /// A game frame took `gap` (between its presents): every 120 frames, the
 /// last 120 (but loads and hitches over 250 ms) move the smooth limit.
 fn frame_took(gap: Duration) {
@@ -208,6 +224,17 @@ fn frame_took(gap: Duration) {
             recent.0.pop_front();
         }
         recent.0.push_back(us);
+        let limit = SMOOTH_US.load(Relaxed);
+        if let Some(next) = quick_release(limit, recent.0.make_contiguous()) {
+            // Start the window again from these frames: the heavy ones before them are another scene's.
+            let keep = recent.0.len() - QUICK_FRAMES;
+            recent.0.drain(..keep);
+            recent.1 = 0;
+            drop(recent);
+            SMOOTH_US.store(next, Relaxed);
+            tracing::debug!(interval_us = next, was_us = limit, "frame pacing: the frames are much quicker, the limit let go at once");
+            return;
+        }
     }
     recent.1 += 1;
     if recent.1 < 120 || recent.0.len() < 120 {
@@ -306,6 +333,22 @@ mod tests {
         assert!(f64::from(smooth_next(0, held, 1)) <= 30_000.0 * 1.2 + 1.0);
         // Never below the median itself.
         assert_eq!(held_p90(10_000, 20_000), 10_000);
+    }
+
+    #[test]
+    fn a_run_of_much_quicker_frames_lets_the_limit_go_at_once() {
+        // The world at 35 ms, then the map at 8 ms: after twelve such frames the limit is theirs.
+        let mut last = vec![35_000; 100];
+        last.extend([8_000; 11]);
+        assert_eq!(quick_release(36_000, &last), None);
+        last.push(8_500);
+        assert_eq!(quick_release(36_000, &last), Some(8_755));
+        // One heavy frame among them: not yet.
+        last.push(30_000);
+        assert_eq!(quick_release(36_000, &last), None);
+        // The world's own uneven frames (a fifth quicker) never do it, nor does no limit.
+        assert_eq!(quick_release(36_000, &[29_000; 40]), None);
+        assert_eq!(quick_release(0, &[8_000; 40]), None);
     }
 
     #[test]

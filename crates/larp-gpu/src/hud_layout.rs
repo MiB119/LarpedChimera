@@ -338,7 +338,7 @@ pub(crate) fn log_draw(shaders: &str, source: &str, placement: Option<Placement>
 
 #[cfg(test)]
 mod tests {
-    use super::{HudState, presented_state, viewport_rect, virtual_hud_said, virtual_size};
+    use super::{HudState, presented_state, viewport_rect, virtual_size};
 
     #[test]
     fn recent_video_only_marks_startup_and_leaves_composed_loading_alone() {
