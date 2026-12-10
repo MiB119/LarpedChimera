@@ -903,6 +903,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         // bars included, so they miss the picture and every edge that moves
         // gets a halo in the generated frames (a 2560x1440 swap chain on a
         // 3440x1440 monitor: each vector 1.34x too wide).
+        // A HUD-less or UI colour buffer tagged later (#3369, #1971, #4020)
+        // must carry this same extent: DLSS-G wants them on the back buffer's
+        // subrect.
         let picture = picture_in(crate::planes::aspect_viewport(size), size);
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
