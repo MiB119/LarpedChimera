@@ -837,6 +837,11 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static FG_PER: AtomicU32 = AtomicU32::new(1);
+
+/// The pictures shown for each of the game's frames now (1 without frame generation), for `crate::framecap`.
+pub(crate) fn shown_each() -> u32 {
+    FG_PER.load(Relaxed).max(1)
+}
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);

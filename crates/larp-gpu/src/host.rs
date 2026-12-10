@@ -17550,6 +17550,8 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                // The frame cap and smooth pacing (`crate::framecap`): with Streamline's frame generation one present is all of a frame's pictures.
+                crate::framecap::pace(streamline, true);
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
