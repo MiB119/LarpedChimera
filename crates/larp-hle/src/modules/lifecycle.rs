@@ -317,6 +317,13 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
+    // A close asked for by another program (Task Manager's End task, a script's close request) comes as
+    // WM_CLOSE alone: left to the default it destroyed the window, the swap chain was made again for a new
+    // one and the process stayed, without a visible way to end it. It ends the title as a user close does.
+    if message == wm::WM_CLOSE {
+        end_title("window closed", Box::new(|| {}));
+        return 0;
+    }
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
         end_title("window closed", Box::new(|| {}));
         return 0;
