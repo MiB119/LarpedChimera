@@ -6280,6 +6280,7 @@ mod tests {
         *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks {
             left: Some((0.5, -0.5)),
             right: Some((-0.8, 0.4)),
+            right_newest: true,
         };
         discard_motion();
         assert!(!RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed));
