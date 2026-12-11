@@ -84,19 +84,6 @@ Each run starts the game, waits until every shader pipeline is loaded at the mai
 
 **What it shows on this system:** smooth pacing at hold 60 kept the frame rate of unpaced play and cut the median frame-to-frame change from about 2.5 ms to about 1 ms. Hold 90 was the most even but cost about four game frames a second. A different card, processor or scene will give different numbers.
 
-### Tried and left out
-
-| Variant | Result on this system |
-|---|---|
-| LarpCity's parallel Streamline backend ([#4020](https://github.com/larpcity/larp/pull/4020)), fixed 3x | 28.7 fps, 99th percentile 47.5 ms, frame-to-frame change 2.70 ms: no gain, and it bypasses Dynamic Multi Frame Generation and smooth pacing |
-| Fat LTO with one codegen unit, pacing off (two runs) | 29.1 and 29.5 fps: no gain over the normal build |
-
-## Not yet confirmed in play
-
-- The map-open pacing fix is from reading the code; it has not been checked by hand.
-- The film grain and lens flare switches are marked unconfirmed by LarpCity as well.
-- The translations of the four new menu rows (ten languages) were not reviewed by native speakers.
-
 ---
 
 *Everything below is LarpCity's own README, unchanged.*
