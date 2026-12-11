@@ -11,7 +11,7 @@ It is a chimera in the plain sense: LarpCity's code, a number of LarpCity pull r
 
 > **Source only.** There are no releases or binaries here, and no game files. Build it yourself ([Building from Source](#building-from-source)); you need your own copy of the game. For setup help, bug reports about the layer itself, and everything not listed below, go to [LarpCity](https://github.com/larpcity/larp).
 >
-> **Tested on one PC.** These changes are checked on a single Windows 11 machine with an RTX 50-series card. Nothing here is tested on AMD or Intel cards, on Linux, or on 16:9 displays beyond what LarpCity already tests.
+> **Tested on one PC.** These changes are checked on a single Windows 11 machine (RTX 5080, Ryzen 7 5800X3D, 3440x1440; details under [What was measured](#what-was-measured)). Nothing here is tested on AMD or Intel cards, on Linux, or on 16:9 displays beyond what LarpCity already tests.
 
 Current base: LarpCity `main` at [`7b6c3f9f`](https://github.com/larpcity/larp/commit/7b6c3f9f) (2026-12-10). The default branch is `larpedchimera`.
 
@@ -50,17 +50,46 @@ These were open (or closed unmerged) at LarpCity when they were merged here. The
 
 ## What was measured
 
-Automated runs in the game world (about 150 seconds each, same save, game frames before frame generation) on the test PC:
+### Test system
 
-| Setup | Game fps | Median frame-to-frame change |
-|---|---|---|
-| LarpCity `main` plus the pull requests above, no pacing | 28–30 | 2.2–2.8 ms |
-| Smooth pacing, hold 90 | 24.8 | 0.55 ms |
-| Smooth pacing, hold 60 | 28.6–28.9 | 0.65–1.1 ms |
+| Part | What was used |
+|---|---|
+| Graphics card | NVIDIA GeForce RTX 5080 (16 GB), driver 621.47 |
+| Processor | AMD Ryzen 7 5800X3D (build flag `-C target-cpu=znver3`) |
+| Memory | 64 GB |
+| Display | 3440x1440 (21:9), HDR on, borderless fullscreen |
+| System | Windows 11 (build 26300), hardware GPU scheduling on |
 
-Smooth pacing at hold 60 kept the frame rate and roughly halved the frame-to-frame variation; hold 90 was smoother still but cost about four frames a second. These numbers time the game's own frames only. They do not show how evenly Streamline places the generated frames on screen.
+### Game settings during the runs
 
-Tried and left out: LarpCity's parallel Streamline backend ([#4020](https://github.com/larpcity/larp/pull/4020)) gave the same frame rate with less even frames on this PC, and a fat-LTO build gave no gain.
+| Setting | Value |
+|---|---|
+| Upscaler | DLSS Quality: rendered at 2288x960, shown at 3440x1440 |
+| Frame generation | DLSS through the Streamline backend, Dynamic Multi Frame Generation with a target of 75 frames shown a second |
+| Reflex | on |
+| Game frame rate setting | 60 |
+
+### Method
+
+Each run starts the game, waits until every shader pipeline is loaded at the main menu, loads the same save into the open world, waits 40 seconds, and then records about 150 seconds with no input. The figures are the medians of the layer's own five-second log samples. They time the **game's own frames, before frame generation**: the frame rate shown on screen is higher, and how evenly Streamline places the generated frames is not captured. The scene drew about 10,000 to 11,000 draw calls a frame with the card around 70 to 85 % busy. Each line is one run unless it says otherwise, so differences of a frame a second or so are within run-to-run variation.
+
+### Results
+
+| Setup | Game fps | Median frame | 95th pct | 99th pct | Median frame-to-frame change |
+|---|---|---|---|---|---|
+| LarpCity `main` plus the pull requests above (before pacing was added) | 28.0 | 35.4 ms | 40.2 ms | 42.4 ms | 2.80 ms |
+| This fork, frame pacing off (two runs) | 28.2 and 29.7 | 35.3 and 33.6 ms | 39.2 and 38.0 ms | 41.5 and 40.4 ms | 2.20 and 2.50 ms |
+| This fork, smooth pacing, hold 90 | 24.8 | 40.8 ms | 44.0 ms | 45.4 ms | 0.55 ms |
+| This fork, smooth pacing, hold 60 (two runs) | 28.6 and 28.9 | 35.0 and 35.2 ms | 38.4 and 37.8 ms | 41.2 and 41.2 ms | 1.10 and 0.65 ms |
+
+**What it shows on this system:** smooth pacing at hold 60 kept the frame rate of unpaced play and cut the median frame-to-frame change from about 2.5 ms to about 1 ms. Hold 90 was the most even but cost about four game frames a second. A different card, processor or scene will give different numbers.
+
+### Tried and left out
+
+| Variant | Result on this system |
+|---|---|
+| LarpCity's parallel Streamline backend ([#4020](https://github.com/larpcity/larp/pull/4020)), fixed 3x | 28.7 fps, 99th percentile 47.5 ms, frame-to-frame change 2.70 ms: no gain, and it bypasses Dynamic Multi Frame Generation and smooth pacing |
+| Fat LTO with one codegen unit, pacing off (two runs) | 29.1 and 29.5 fps: no gain over the normal build |
 
 ## Not yet confirmed in play
 
