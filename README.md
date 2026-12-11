@@ -1,3 +1,79 @@
+# LarpedChimera
+
+**LarpedChimera** is a personal fork of [LarpCity](https://github.com/larpcity/larp) (`larp`). It follows LarpCity's `main` branch and adds a small set of changes aimed at one kind of setup:
+
+- an **NVIDIA RTX 50-series** card using **DLSS with Streamline frame generation**,
+- a **21:9 ultrawide** display,
+- **even frame pacing** over peak frame rate,
+- mixed **controller and mouse/keyboard** play.
+
+It is a chimera in the plain sense: LarpCity's code, a number of LarpCity pull requests that are still open, a few pieces from other forks, and some work of our own. Everything stays under LarpCity's licence (GPL-3.0-or-later), and every borrowed commit keeps its author.
+
+> **Source only.** There are no releases or binaries here, and no game files. Build it yourself ([Building from Source](#building-from-source)); you need your own copy of the game. For setup help, bug reports about the layer itself, and everything not listed below, go to [LarpCity](https://github.com/larpcity/larp).
+>
+> **Tested on one PC.** These changes are checked on a single Windows 11 machine with an RTX 50-series card. Nothing here is tested on AMD or Intel cards, on Linux, or on 16:9 displays beyond what LarpCity already tests.
+
+Current base: LarpCity `main` at [`7b6c3f9f`](https://github.com/larpcity/larp/commit/7b6c3f9f) (2026-12-10). The default branch is `larpedchimera`.
+
+## What this fork adds
+
+### Our own work
+
+| Change | Where to find it |
+|---|---|
+| **Dynamic Multi Frame Generation.** DLSS frame generation picks its multiplier from moment to moment to reach a target frame rate, instead of a fixed 2x/3x/4x. Needs the Streamline backend, an RTX 50 card and a recent driver; elsewhere the fixed multiplier stays. | `F10` → **Frames** → *Dynamic frame generation target* (`fg_dynamic`, `LARP_FG_DYNAMIC`) |
+| **Menu rows for the frame cap and frame pacing** (see below), changeable while the game runs. | `F10` → **Frames** → *Frame cap*, *Frame pacing*, *Frame pacing hold* |
+| **Pacing lets go when a scene gets lighter.** When the map or a menu opens over the world, smooth pacing drops its limit at once instead of over several seconds. | automatic with *Frame pacing* = smooth |
+| **A plain close request ends the game.** `WM_CLOSE` from a script or Task Manager's *End task* used to destroy the window and leave the process running. | automatic |
+| **Screen-effect switches on `main`.** LarpCity's vignette, film grain and lens flare switches from its v1.3.1 release line, carried over to `main`. | `F10` → **Display** → *Screen effects* |
+
+### From other forks
+
+| Change | From |
+|---|---|
+| **Frame cap and smooth frame pacing.** The game's frames are held to the time they have lately taken, so they arrive at one even rate and frame generation shows less judder. Off by default here. | [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot) (larp-dilih 1.3) |
+| **The crosshair stays centred** when the radar sits at the screen edge on an ultrawide display (`LARP_HUD_GROUP=old` restores the old rule). | DropItLikeItsHot |
+| **DLSS pre-exposure guard**: a pre-exposure that is not finite or not above zero counts as 1. | [skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.5.2 |
+
+### LarpCity pull requests merged ahead of time
+
+These were open (or closed unmerged) at LarpCity when they were merged here. They are their authors' work; if LarpCity merges them, they simply stop being a difference.
+
+| Area | Pull requests |
+|---|---|
+| **Ultrawide HUD** | [#3167](https://github.com/larpcity/larp/pull/3167) ultrawide HUD, pause menu, map, loading screens and world markers · [#4681](https://github.com/larpcity/larp/pull/4681) radar honours the screen-edge layout |
+| **Frame generation** | [#3362](https://github.com/larpcity/larp/pull/3362) motion vectors follow the camera through fast turns · [#4409](https://github.com/larpcity/larp/pull/4409) Streamline input textures retired safely · [#5193](https://github.com/larpcity/larp/pull/5193) DLSS-G told where the picture is when it has bars |
+| **Mouse and cursor** | [#4872](https://github.com/larpcity/larp/pull/4872) mouse taken back after the map, F10 or a focus loss · [#3562](https://github.com/larpcity/larp/pull/3562) stationary cursor hidden during controller play · [#3527](https://github.com/larpcity/larp/pull/3527) stuck mouse buttons released |
+| **Picture fixes** | [#3431](https://github.com/larpcity/larp/pull/3431) the title's last two static samplers · [#3096](https://github.com/larpcity/larp/pull/3096) ray-traced local shadow atlas · [#1418](https://github.com/larpcity/larp/pull/1418) purple-outline shader math · [#3531](https://github.com/larpcity/larp/pull/3531) water culling guard · [#2018](https://github.com/larpcity/larp/pull/2018) opt-in `LARP_MIP_BIAS` |
+| **Performance** | [#3145](https://github.com/larpcity/larp/pull/3145) coalesced shader loads · [#1965](https://github.com/larpcity/larp/pull/1965) radix-sort shader replacement · [#1700](https://github.com/larpcity/larp/pull/1700) bytecode decoded once · [#1403](https://github.com/larpcity/larp/pull/1403) idle staging arenas capped · [#3746](https://github.com/larpcity/larp/pull/3746) pager spin-loop backoff · [#3635](https://github.com/larpcity/larp/pull/3635) threaded texture detiling |
+| **Audio** | [#2458](https://github.com/larpcity/larp/pull/2458) XMA decoding on two workers · [#3858](https://github.com/larpcity/larp/pull/3858) Opus decode and convolution off the audio thread |
+
+## What was measured
+
+Automated runs in the game world (about 150 seconds each, same save, game frames before frame generation) on the test PC:
+
+| Setup | Game fps | Median frame-to-frame change |
+|---|---|---|
+| LarpCity `main` plus the pull requests above, no pacing | 28–30 | 2.2–2.8 ms |
+| Smooth pacing, hold 90 | 24.8 | 0.55 ms |
+| Smooth pacing, hold 60 | 28.6–28.9 | 0.65–1.1 ms |
+
+Smooth pacing at hold 60 kept the frame rate and roughly halved the frame-to-frame variation; hold 90 was smoother still but cost about four frames a second. These numbers time the game's own frames only. They do not show how evenly Streamline places the generated frames on screen.
+
+Tried and left out: LarpCity's parallel Streamline backend ([#4020](https://github.com/larpcity/larp/pull/4020)) gave the same frame rate with less even frames on this PC, and a fat-LTO build gave no gain.
+
+## Not yet confirmed in play
+
+- The map-open pacing fix is from reading the code; it has not been checked by hand.
+- The film grain and lens flare switches are marked unconfirmed by LarpCity as well.
+- The translations of the four new menu rows (ten languages) were not reviewed by native speakers.
+
+---
+
+*Everything below is LarpCity's own README, unchanged.*
+
+---
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
