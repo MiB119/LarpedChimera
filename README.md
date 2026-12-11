@@ -25,7 +25,18 @@ Current base: LarpCity `main` at [`7b6c3f9f`](https://github.com/larpcity/larp/c
 | **Menu rows for the frame cap and frame pacing** (see below), changeable while the game runs. | `F10` → **Frames** → *Frame cap*, *Frame pacing*, *Frame pacing hold* |
 | **Pacing lets go when a scene gets lighter.** When the map or a menu opens over the world, smooth pacing drops its limit at once instead of over several seconds. | automatic with *Frame pacing* = smooth |
 | **A plain close request ends the game.** `WM_CLOSE` from a script or Task Manager's *End task* used to destroy the window and leave the process running. | automatic |
-| **Screen-effect switches on `main`.** LarpCity's vignette, film grain and lens flare switches from its v1.3.1 release line, carried over to `main`. | `F10` → **Display** → *Screen effects* |
+
+### From LarpCity's v1.3.1 release line
+
+LarpCity's release line has changes its `main` branch does not have yet. These are carried over here; they are their authors' work.
+
+| Change | Where to find it |
+|---|---|
+| **Screen-effect switches**: vignette, film grain and lens flares. | `F10` → **Display** → *Screen effects* |
+| **FOV settings** for third and first person, on foot and in a vehicle. | `F10` → **Display** → *Field of view* |
+| **Weather fix** for the title's stuck weather (game build 1.0.2.1, off by default), with the season that follows the story's chapters. | `F10` → **Display** → *Weather* → *Weather fix* (`weather_fix`, `LARP_WEATHER_FIX`) |
+| **DualSense triggers** read as fully pressed at 95 %, with or without trigger resistance. | automatic |
+| **Mouse and keyboard fixes**: Alt system chords guarded, smoother camera hand-off on release, puzzle drags move only the stick pressed last, Tab + Q switches the item wheel's panel, and an F10 reset honours the launcher's camera default. | automatic |
 
 ### From other forks
 
