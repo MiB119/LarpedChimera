@@ -1,7 +1,7 @@
-//! The layer's frame cap and frame pacing, both off by default. Ported for this PC's build from
+//! The layer's frame cap and frame pacing, both off by default. Ported from
 //! RicerBoy/DropItLikeItsHot (larp-dilih 1.3, crates/larp-gpu/src/framecap.rs, GPL-3.0): here smooth
-//! pacing is on only with `LARP_FRAME_PACING=smooth`, there is no settings.ini row, and the pictures
-//! shown for a frame are Streamline's (`crate::slfg`).
+//! pacing is on only where it is asked for (the `frame_pacing` row, `LARP_FRAME_PACING=smooth`), the
+//! rows change while the title runs, and the pictures shown for a frame are Streamline's (`crate::slfg`).
 //!
 //!
 //! `frame_cap` (settings.ini, F10's Display page; `LARP_FRAME_CAP`): `off`
@@ -67,49 +67,83 @@ fn parse_cap(text: &str) -> Result<Option<Option<f64>>, ()> {
     }
 }
 
-/// The settings file's choices (`larp_hle::settings`), given at its load,
-/// before the first present; the variables win.
-static ASKED_CAP: Mutex<Option<String>> = Mutex::new(None);
-/// Smooth by default since the 1.3 playtest (owner: "frametime pacing should be on by default").
+/// The settings' choices (`larp_hle::settings`: the file's rows, the menu's changes while the title runs):
+/// the cap in thousandths of a picture a second (0: none), smooth pacing, and its hold. The settings hand
+/// over a variable's value where one is set; with no settings (a test, a tool) the variables are read here.
+static ASKED_CAP_MILLI: AtomicU32 = AtomicU32::new(0);
 static ASKED_SMOOTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ASKED_HOLD: AtomicU32 = AtomicU32::new(0);
+/// The settings gave their choices: the variables are theirs to read, not ours.
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The settings file's `frame_cap`, as its text (`None`: off).
-#[allow(dead_code)]
-pub fn ask_cap(text: Option<String>) {
-    *ASKED_CAP.lock().unwrap_or_else(|e| e.into_inner()) = text;
-}
-
-/// The settings file's `frame_pacing`: smooth or not (smooth unless the file says `cap`).
-#[allow(dead_code)]
-pub fn ask_smooth(on: bool) {
-    ASKED_SMOOTH.store(on, Relaxed);
-}
-
-/// The cap in pictures shown a second (0: none), found once.
-fn cap_fps() -> f64 {
-    static CAP: OnceLock<f64> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        let asked = std::env::var("LARP_FRAME_CAP")
-            .ok()
-            .or_else(|| ASKED_CAP.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            .unwrap_or_default();
-        match parse_cap(&asked) {
-            Ok(None) => 0.0,
-            Ok(Some(None)) => match refresh_hz() {
-                0 => {
-                    tracing::warn!("frame cap: auto, but the monitor's refresh is not known; no cap");
-                    0.0
-                }
-                hz => {
-                    let cap = under_refresh(f64::from(hz));
-                    tracing::info!(refresh_hz = hz, cap = format_args!("{cap:.2}"), "frame cap: auto, just under the monitor's refresh");
-                    cap
-                }
-            },
-            Ok(Some(Some(cap))) => {
-                tracing::info!(cap, "frame cap: pictures shown a second");
+/// A cap asked for, in pictures shown a second (0: none): `None` is auto, just under the monitor's refresh.
+fn resolve_cap(asked: Option<Option<f64>>) -> f64 {
+    match asked {
+        None => 0.0,
+        Some(None) => match refresh_hz() {
+            0 => {
+                tracing::warn!("frame cap: auto, but the monitor's refresh is not known; no cap");
+                0.0
+            }
+            hz => {
+                let cap = under_refresh(f64::from(hz));
+                tracing::info!(refresh_hz = hz, cap = format_args!("{cap:.2}"), "frame cap: auto, just under the monitor's refresh");
                 cap
             }
+        },
+        Some(Some(cap)) => {
+            tracing::info!(cap, "frame cap: pictures shown a second");
+            cap
+        }
+    }
+}
+
+/// The settings' `frame_cap`: `None` or 0 off, below 0 auto (just under the monitor's refresh), else
+/// pictures shown a second (30 to 360). Takes effect at the next present.
+pub fn ask_cap(value: Option<f64>) {
+    ASKED.store(true, Relaxed);
+    let cap = match value {
+        Some(v) if v < 0.0 => resolve_cap(Some(None)),
+        Some(v) if (30.0..=360.0).contains(&v) => resolve_cap(Some(Some(v))),
+        _ => 0.0,
+    };
+    ASKED_CAP_MILLI.store((cap * 1000.0).round() as u32, Relaxed);
+}
+
+/// The settings' `frame_pacing`: smooth or not. Takes effect at the next present.
+pub fn ask_smooth(on: bool) {
+    ASKED.store(true, Relaxed);
+    if ASKED_SMOOTH.swap(on, Relaxed) != on {
+        tracing::info!(smooth = on, "frame pacing: smooth holds the game's frames to the time they have lately taken");
+    }
+}
+
+/// The settings' `frame_pacing_hold`: which of 100 recent frame times smooth pacing holds the frames to,
+/// 50 to 95 (`None`: 90).
+pub fn ask_hold(value: Option<f64>) {
+    ASKED.store(true, Relaxed);
+    let hold = value.map(|v| v.round() as u32).filter(|h| (50..=95).contains(h)).unwrap_or(0);
+    ASKED_HOLD.store(hold, Relaxed);
+}
+
+/// For the settings menu: how smooth pacing stands now, empty with nothing to say.
+pub fn status() -> String {
+    match SMOOTH_US.load(Relaxed) {
+        0 => String::new(),
+        us => format!("holding the game's frames to {:.1} ms ({:.0} a second)", f64::from(us) / 1000.0, 1_000_000.0 / f64::from(us)),
+    }
+}
+
+/// The cap in pictures shown a second (0: none).
+fn cap_fps() -> f64 {
+    if ASKED.load(Relaxed) {
+        return f64::from(ASKED_CAP_MILLI.load(Relaxed)) / 1000.0;
+    }
+    static CAP: OnceLock<f64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let asked = std::env::var("LARP_FRAME_CAP").unwrap_or_default();
+        match parse_cap(&asked) {
+            Ok(asked) => resolve_cap(asked),
             Err(()) => {
                 tracing::warn!(value = asked.trim(), "frame cap: off, auto or 30 to 360 (LARP_FRAME_CAP); no cap");
                 0.0
@@ -118,19 +152,13 @@ fn cap_fps() -> f64 {
     })
 }
 
-/// Whether smooth pacing is asked for (`LARP_FRAME_PACING=smooth`, or the file's).
+/// Whether smooth pacing is asked for (the settings' row, else `LARP_FRAME_PACING=smooth`).
 fn smooth_asked() -> bool {
+    if ASKED.load(Relaxed) {
+        return ASKED_SMOOTH.load(Relaxed);
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = match std::env::var("LARP_FRAME_PACING") {
-            Ok(v) => v.trim().eq_ignore_ascii_case("smooth"),
-            Err(_) => ASKED_SMOOTH.load(Relaxed),
-        };
-        if on {
-            tracing::info!("frame pacing: smooth, the game's frames held to the time they have lately taken");
-        }
-        on
-    })
+    *ON.get_or_init(|| std::env::var("LARP_FRAME_PACING").is_ok_and(|v| v.trim().eq_ignore_ascii_case("smooth")))
 }
 
 /// The pictures the screen shows for each of the game's frames now.
@@ -186,15 +214,18 @@ fn held_p90(p90: u32, median: u32) -> u32 {
 /// without frame generation: a player's report on 1.2.4.2).
 static WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `LARP_FRAME_PACING_HOLD=<50..95>`: which of 100 recent frame times smooth pacing holds the frames to (90 unless
-/// set). Lower costs less frame rate and evens the frames out less: the frames slower than it come late.
+/// Which of 100 recent frame times smooth pacing holds the frames to (the settings' `frame_pacing_hold`, else
+/// `LARP_FRAME_PACING_HOLD=<50..95>`; 90 unless set). Lower costs less frame rate and evens the frames out
+/// less: the frames slower than it come late.
 fn hold_percent() -> usize {
+    if ASKED.load(Relaxed) {
+        return match ASKED_HOLD.load(Relaxed) {
+            0 => 90,
+            hold => hold as usize,
+        };
+    }
     static HOLD: OnceLock<usize> = OnceLock::new();
-    *HOLD.get_or_init(|| {
-        let hold = std::env::var("LARP_FRAME_PACING_HOLD").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|h| (50..=95).contains(h)).unwrap_or(90);
-        tracing::info!(hold, "frame pacing: the frames are held to this one of 100 recent frame times (LARP_FRAME_PACING_HOLD)");
-        hold
-    })
+    *HOLD.get_or_init(|| std::env::var("LARP_FRAME_PACING_HOLD").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|h| (50..=95).contains(h)).unwrap_or(90))
 }
 
 /// The frames a quick release looks at.
@@ -203,7 +234,7 @@ const QUICK_FRAMES: usize = 12;
 /// Smooth pacing's limit let go at once: with the limit `now` and the game's last frame times `last`, the new
 /// limit when each of the last [`QUICK_FRAMES`] took under 6 tenths of it (the map or a menu opened over the
 /// world: light frames after heavy ones), else none. Without it the limit fell a fifth every 120 frames, so the
-/// map ran at the world's frame rate for several seconds after it opened (this PC, main-7b6c3f9f+pc7).
+/// map ran at the world's frame rate for several seconds after it opened.
 fn quick_release(now: u32, last: &[u32]) -> Option<u32> {
     if now == 0 || last.len() < QUICK_FRAMES {
         return None;
@@ -261,8 +292,12 @@ fn frame_took(gap: Duration) {
 /// picture. `game_frame`: the present ends one of the game's frames (the
 /// layer's own present of it, not a generated picture's).
 pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
-    if cap_fps() <= 0.0 && !smooth_asked() {
-        return;
+    if !smooth_asked() {
+        // Turned off (the menu's row): no limit of its own is left behind.
+        SMOOTH_US.store(0, Relaxed);
+        if cap_fps() <= 0.0 {
+            return;
+        }
     }
     let _zone = larp_tracy::zone!("frame cap: wait");
     static LAST_GAME: Mutex<Option<Instant>> = Mutex::new(None);

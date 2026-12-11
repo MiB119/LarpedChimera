@@ -56,6 +56,17 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The layer's cap on the pictures shown a second (`larp_gpu::framecap`): 0 none, -1 just under the
+    /// monitor's refresh, else 30 to 360.
+    FrameCap,
+    /// Smooth frame pacing (`larp_gpu::framecap`): 0 off, 1 the game's frames held to the time they have
+    /// lately taken.
+    FramePacing,
+    /// Which of 100 recent frame times smooth pacing holds the frames to (`larp_gpu::framecap`): 50 to 95.
+    FramePacingHold,
+    /// Dynamic Multi Frame Generation's target (`larp_gpu::slfg`): 0 the fixed multiplier, -1 the display's
+    /// refresh rate, else the frame rate shown to aim for.
+    DynamicFg,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -102,6 +113,8 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FrameCap | Target::FramePacing | Target::DynamicFg => Some("off"),
+            Target::FramePacingHold => Some("90"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -127,6 +140,10 @@ impl Target {
             | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::FramePacingHold
+            | Target::DynamicFg
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -519,6 +536,84 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "fg_dynamic",
+        page: Page::Picture,
+        label: "Dynamic frame generation target",
+        about: "Dynamic Multi Frame Generation: DLSS frame generation picks its multiplier from moment to moment to reach this frame rate shown, in place of the fixed multiplier (auto: the display's refresh rate). Needs the Streamline backend, an RTX 50 card and a recent driver; elsewhere the fixed multiplier stays.",
+        target: Target::DynamicFg,
+        choices: &[
+            c("off", 0.0),
+            c("auto", -1.0),
+            c("60", 60.0),
+            c("75", 75.0),
+            c("90", 90.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("175", 175.0),
+            c("240", 240.0),
+            c("360", 360.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FG_DYNAMIC"),
+    },
+    Setting {
+        key: "frame_cap",
+        page: Page::Picture,
+        label: "Frame cap",
+        about: "The layer's own cap on the pictures shown a second, counting generated frames (auto: just under the monitor's refresh, so a variable-refresh screen stays in its range). Off leaves the game's own frame rate setting alone.",
+        target: Target::FrameCap,
+        choices: &[
+            c("off", 0.0),
+            c("auto", -1.0),
+            c("30", 30.0),
+            c("45", 45.0),
+            c("60", 60.0),
+            c("75", 75.0),
+            c("90", 90.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("144", 144.0),
+            c("165", 165.0),
+            c("175", 175.0),
+            c("240", 240.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FRAME_CAP"),
+    },
+    Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Frame pacing",
+        about: "Smooth holds the game's frames to the time they have lately taken, so they come at one even rate, which frame generation shows as less judder. It can cost a little frame rate where the game's frames are uneven.",
+        target: Target::FramePacing,
+        choices: &[c("off", 0.0), c("smooth", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_PACING"),
+    },
+    Setting {
+        key: "frame_pacing_hold",
+        page: Page::Picture,
+        label: "Frame pacing hold",
+        about: "Which of 100 recent frame times smooth pacing holds the frames to. Higher is more even and costs more frame rate; lower costs less and lets the slower frames come late.",
+        target: Target::FramePacingHold,
+        choices: &[
+            c("50", 50.0),
+            c("55", 55.0),
+            c("60", 60.0),
+            c("65", 65.0),
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FRAME_PACING_HOLD"),
     },
     Setting {
         key: "reflex",

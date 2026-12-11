@@ -845,6 +845,8 @@ struct State {
     dynamic_supported: bool,
     /// The dynamic mode is what is set now ([`dynamic_target`]).
     dynamic: bool,
+    /// The target the dynamic mode was set with (`None`: the fixed multiplier is set).
+    dynamic_target: Option<f32>,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -992,6 +994,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
 /// of the title's from moment to moment, and the multiplier of the menu is
 /// only on or off. Unset, or where it is not supported: the fixed multiplier.
 fn dynamic_target() -> Option<f32> {
+    match ASKED_DYNAMIC.load(Relaxed) {
+        DYNAMIC_NOT_ASKED => {}
+        DYNAMIC_OFF => return None,
+        bits => return Some(f32::from_bits(bits)),
+    }
     static TARGET: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *TARGET.get_or_init(|| {
         let value = std::env::var("LARP_FG_DYNAMIC").ok()?;
@@ -1008,6 +1015,39 @@ fn dynamic_target() -> Option<f32> {
             },
         }
     })
+}
+
+/// The settings' choice of the dynamic mode's target (`larp_hle::settings`), as an `f32`'s bits; else one of
+/// these two. No frame rate has either's bits (a NaN, and one more).
+const DYNAMIC_NOT_ASKED: u32 = u32::MAX;
+const DYNAMIC_OFF: u32 = u32::MAX - 1;
+static ASKED_DYNAMIC: AtomicU32 = AtomicU32::new(DYNAMIC_NOT_ASKED);
+/// How the dynamic mode stands, for the menu: 0 not tried yet, 1 set, 2 refused or not supported.
+static DYNAMIC_STANDS: AtomicU32 = AtomicU32::new(0);
+
+/// The settings' `fg_dynamic`: `None` or 0 the fixed multiplier, below 0 the display's refresh rate as the
+/// target, else the frame rate shown to aim for (30 to 1000). The settings hand over `LARP_FG_DYNAMIC`'s
+/// value where it is set. A change is set at the next present.
+pub fn ask_dynamic(value: Option<f64>) {
+    let bits = match value {
+        Some(v) if v < 0.0 => 0.0f32.to_bits(),
+        Some(v) if (30.0..=1000.0).contains(&v) => (v as f32).to_bits(),
+        _ => DYNAMIC_OFF,
+    };
+    ASKED_DYNAMIC.store(bits, Relaxed);
+}
+
+/// For the settings menu: how Dynamic Multi Frame Generation stands, empty with nothing to say.
+pub fn dynamic_status() -> String {
+    if dynamic_target().is_none() {
+        return String::new();
+    }
+    match DYNAMIC_STANDS.load(Relaxed) {
+        1 => "set: DLSS-G picks the multiplier from moment to moment".to_owned(),
+        2 => "not supported here (needs an RTX 50 card, a recent driver and the Streamline backend): the fixed multiplier is used".to_owned(),
+        _ if !live() => "needs the Streamline frame generation backend and frame generation on".to_owned(),
+        _ => String::new(),
+    }
 }
 
 /// Keeps enough prior tagged input textures alive to cover the proxy
@@ -1049,7 +1089,12 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    // The dynamic mode first where it is asked for and supported: the count
+    // given is ignored by it. Refused, the fixed multiplier is set as before
+    // and the mode is not tried again.
+    let dynamic = if on && state.dynamic_supported { dynamic_target() } else { None };
+    // A changed target (the menu's row) is set like a changed count.
+    if on == state.on && generated == state.generated && dynamic == state.dynamic_target {
         return;
     }
     if on {
@@ -1074,12 +1119,13 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     };
     let try_set = |enable: bool, gen_count: u32| try_set_as(enable, gen_count, None);
     let was_on = state.on;
-    // The dynamic mode first where it is asked for and supported: the count
-    // given is ignored by it. Refused, the fixed multiplier is set as before
-    // and the mode is not tried again.
-    let dynamic = if on && state.dynamic_supported { dynamic_target() } else { None };
     let mut code = try_set_as(on, generated, dynamic);
     state.dynamic = dynamic.is_some() && (code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM);
+    state.dynamic_target = if state.dynamic { dynamic } else { None };
+    if on {
+        let asked = dynamic_target().is_some();
+        DYNAMIC_STANDS.store(if state.dynamic { 1 } else if asked { 2 } else { 0 }, Relaxed);
+    }
     if dynamic.is_some() {
         tracing::info!(
             set = state.dynamic,

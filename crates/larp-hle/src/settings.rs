@@ -317,6 +317,24 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares => {
             switch_value(&text)
         }
+        // Off, auto, or any frame rate of the variable's range.
+        Target::FrameCap | Target::DynamicFg => {
+            let most = if s.target == Target::FrameCap { 360.0 } else { 1000.0 };
+            match text.trim().to_ascii_lowercase().as_str() {
+                "off" | "no" | "false" | "none" => Some(0.0),
+                "0" if s.target == Target::FrameCap => Some(0.0),
+                "auto" | "on" | "yes" | "true" => Some(-1.0),
+                "0" | "1" => Some(-1.0),
+                n => n.parse::<f64>().ok().filter(|v| (30.0..=most).contains(v)),
+            }
+        }
+        // Smooth, or not (`cap` is the fork's name for the cap alone).
+        Target::FramePacing => match text.trim().to_ascii_lowercase().as_str() {
+            "smooth" | "on" | "1" => Some(1.0),
+            "off" | "cap" | "0" => Some(0.0),
+            _ => None,
+        },
+        Target::FramePacingHold => text.trim().parse::<f64>().ok().filter(|v| (50.0..=95.0).contains(v)),
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -375,6 +393,10 @@ fn env_values(s: &Setting) -> String {
             "on, off, 1, 0, true, false, yes, no".to_owned()
         }
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
+        Target::FrameCap => format!("{}, or a number from 30 to 360", names()),
+        Target::DynamicFg => format!("{}, or a number from 30 to 1000", names()),
+        Target::FramePacing => names(),
+        Target::FramePacingHold => format!("{}, or a whole number from 50 to 95", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
     }
@@ -419,6 +441,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FrameCap => larp_gpu::framecap::ask_cap(value),
+        Target::FramePacing => larp_gpu::framecap::ask_smooth(value == Some(1.0)),
+        Target::FramePacingHold => larp_gpu::framecap::ask_hold(value),
+        Target::DynamicFg => larp_gpu::slfg::ask_dynamic(value),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -478,6 +504,9 @@ fn ours_status(target: Target) -> String {
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::FramePacing => larp_gpu::framecap::status(),
+        Target::DynamicFg => larp_gpu::slfg::dynamic_status(),
+        Target::FrameCap | Target::FramePacingHold => String::new(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language
@@ -1059,6 +1088,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::FramePacingHold
+            | Target::DynamicFg
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -1111,6 +1144,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FrameCap
+            | Target::FramePacing
+            | Target::FramePacingHold
+            | Target::DynamicFg
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson

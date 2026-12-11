@@ -514,6 +514,15 @@
         "status.taken_next_start": "Preso al prossimo avvio.",
         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
         "status.upscaler_missing": "{0} non presente: {1}.",
-        "status.waits_frame_reset": "Attende il reset dei frame del gioco."
+        "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
+        "look.section.pacing": "Cadenza dei fotogrammi",
+        "setting.fg_dynamic.label": "Obiettivo della generazione dinamica di fotogrammi",
+        "setting.fg_dynamic.about": "Dynamic Multi Frame Generation: la generazione di fotogrammi DLSS sceglie il moltiplicatore momento per momento per raggiungere questa frequenza di fotogrammi mostrata, al posto del moltiplicatore fisso (auto: la frequenza di aggiornamento dello schermo). Richiede il backend Streamline, una scheda RTX 50 e un driver recente; altrimenti resta il moltiplicatore fisso.",
+        "setting.frame_cap.label": "Limite di fotogrammi",
+        "setting.frame_cap.about": "Il limite proprio del layer per le immagini mostrate al secondo, contando i fotogrammi generati (auto: appena sotto la frequenza del monitor, così uno schermo a frequenza variabile resta nel suo intervallo). Disattivato lascia solo l'impostazione di frequenza del gioco.",
+        "setting.frame_pacing.label": "Cadenza dei fotogrammi",
+        "setting.frame_pacing.about": "Smooth mantiene i fotogrammi del gioco al tempo che hanno richiesto di recente, così arrivano a un ritmo uniforme e la generazione di fotogrammi mostra meno scatti. Può costare un po' di frequenza quando i fotogrammi del gioco sono irregolari.",
+        "setting.frame_pacing_hold.label": "Soglia della cadenza",
+        "setting.frame_pacing_hold.about": "A quale dei 100 tempi di fotogramma recenti Smooth mantiene i fotogrammi. Più alto è più uniforme e costa più frequenza; più basso costa meno e lascia arrivare in ritardo i fotogrammi lenti."
     }
 }
