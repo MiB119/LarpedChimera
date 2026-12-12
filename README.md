@@ -45,6 +45,7 @@ LarpCity's release line has changes its `main` branch does not have yet. These a
 |---|---|
 | **Frame cap and smooth frame pacing.** The game's frames are held to the time they have lately taken, so they arrive at one even rate and frame generation shows less judder. Off by default here. | [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot) (larp-dilih 1.3) |
 | **The crosshair stays centred** when the radar sits at the screen edge on an ultrawide display (`LARP_HUD_GROUP=old` restores the old rule). | DropItLikeItsHot |
+| **Raw mouse input on its own thread**: mouse reports are taken as they arrive instead of once a frame with the game's window messages, for an even camera turn at a steady frame rate. Written for this fork's own mouse code (`LARP_MOUSE_RAW_THREAD=0` turns it off). | [skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.5.3 |
 | **DLSS pre-exposure guard**: a pre-exposure that is not finite or not above zero counts as 1. | [skuza-oss/vodka](https://github.com/skuza-oss/vodka) v0.5.2 |
 
 ### LarpCity pull requests merged ahead of time

@@ -2463,6 +2463,12 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     }) {
         return hook.map_or(default_ok, |f| f(hwnd as usize));
     }
+    // With the raw-input thread the mouse's reports go to its window, not the
+    // title's: a registration is one a process, so this one would take them back.
+    #[cfg(not(test))]
+    if raw_thread::active() {
+        return true;
+    }
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
@@ -3180,24 +3186,157 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
-            if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-                // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
-                }
-                if deliberate_motion(dx, dy) {
-                    super::note_input(super::LastInput::KeyboardMouse);
-                }
-                // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
-                }
-            }
+            take_raw_packet(lparam);
             false
         }
         _ => false,
+    }
+}
+
+/// One raw mouse report's motion, gathered for the look: from the window that
+/// holds the capture, or from the raw-input thread while the mouse is captured.
+#[cfg(windows)]
+fn take_raw_packet(lparam: isize) {
+    if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+        // Relative motion
+        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+        if dx != 0 || dy != 0 {
+            crate::vehicle::note_mouse_motion();
+        }
+        if deliberate_motion(dx, dy) {
+            super::note_input(super::LastInput::KeyboardMouse);
+        }
+        // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+            crate::mousehook::add_motion(dx, dy);
+        }
+    }
+}
+
+/// The mouse's raw reports taken on a thread of their own.
+///
+/// The title looks at its window's messages once a frame, so reports sent to
+/// that window were gathered a frame's worth at a time: a camera read between
+/// two looks got none of the motion since the last, and the next got it twice
+/// over, which shows as an uneven turn at a steady frame rate. A hidden
+/// message-only window on its own thread takes them as they come
+/// (`RIDEV_INPUTSINK`, so also while another window is in front: only counted
+/// while the mouse is captured, which ends with the focus). After
+/// skuza-oss/vodka v0.5.3. `LARP_MOUSE_RAW_THREAD=0` leaves the reports to the
+/// title's window; so does a thread that could not start.
+#[cfg(all(windows, not(test)))]
+mod raw_thread {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn window_proc(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
+        if message == WM_INPUT && super::is_captured() {
+            super::take_raw_packet(lparam);
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::info!("mouse: the first report of a captured mouse came to the raw-input thread"));
+        }
+        // SAFETY: the default procedure, which also lets go of a WM_INPUT's data.
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// Makes the window, registers the mouse for it and says how that went;
+    /// then its message loop, to the thread's end.
+    fn run(said: std::sync::mpsc::SyncSender<Result<(), String>>) {
+        use windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, RegisterClassExW, WNDCLASSEXW,
+        };
+        let failed = |what: &str| Err(format!("{what}: {}", std::io::Error::last_os_error()));
+        let class: Vec<u16> = "larp raw mouse\0".encode_utf16().collect();
+        // SAFETY: plain Win32 calls with this thread's own class, window and structures.
+        unsafe {
+            // A little above the game's threads: it does next to nothing, and must not wait for them.
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            let instance = GetModuleHandleW(std::ptr::null());
+            let mut wc: WNDCLASSEXW = std::mem::zeroed();
+            wc.cbSize = size_of::<WNDCLASSEXW>() as u32;
+            wc.lpfnWndProc = Some(window_proc);
+            wc.hInstance = instance;
+            wc.lpszClassName = class.as_ptr();
+            if RegisterClassExW(&wc) == 0
+                && std::io::Error::last_os_error().raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32)
+            {
+                let _ = said.send(failed("RegisterClassExW"));
+                return;
+            }
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                let _ = said.send(failed("CreateWindowExW"));
+                return;
+            }
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+                usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            };
+            if RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                let _ = said.send(failed("RegisterRawInputDevices"));
+                return;
+            }
+            ACTIVE.store(true, Ordering::Release);
+            let _ = said.send(Ok(()));
+            let mut message: MSG = std::mem::zeroed();
+            while GetMessageW(&mut message, hwnd, 0, 0) > 0 {
+                DispatchMessageW(&message);
+            }
+            ACTIVE.store(false, Ordering::Release);
+        }
+    }
+
+    /// Whether the thread has the mouse's reports; the first call starts it.
+    pub(super) fn active() -> bool {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            if !larp_core::switch::on_by_default("LARP_MOUSE_RAW_THREAD") {
+                tracing::info!("mouse: raw input left to the title's window (LARP_MOUSE_RAW_THREAD=0)");
+                return;
+            }
+            let (say, said) = std::sync::mpsc::sync_channel(1);
+            let went = match std::thread::Builder::new().name("raw mouse".into()).spawn(move || run(say)) {
+                Ok(_) => said
+                    .recv_timeout(std::time::Duration::from_millis(500))
+                    .unwrap_or_else(|_| Err("no answer in 500 ms".into())),
+                Err(e) => Err(e.to_string()),
+            };
+            match went {
+                Ok(()) => tracing::info!(
+                    "mouse: raw input taken on a thread of its own, as it comes (LARP_MOUSE_RAW_THREAD=0 leaves it to the title's window)"
+                ),
+                Err(why) => tracing::warn!(why, "mouse: no raw-input thread, raw input stays with the title's window"),
+            }
+        });
+        ACTIVE.load(Ordering::Acquire)
     }
 }
 
