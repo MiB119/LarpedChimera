@@ -1142,6 +1142,10 @@ impl State {
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
         }
+        // A pad in use keeps the display awake: Windows does not count it as the user being there.
+        if pads.iter().flatten().any(PadState::pressed) {
+            crate::keepawake::pad_used();
+        }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
