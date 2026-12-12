@@ -9,11 +9,42 @@
 
 It is a chimera in the plain sense: LarpCity's code, a number of LarpCity pull requests that are still open, a few pieces from other forks, and some work of our own. Everything stays under LarpCity's licence (GPL-3.0-or-later), and every borrowed commit keeps its author.
 
-> **Downloads.** The [Releases page](../../releases) has an update zip with the fork's `larp.exe` and replacement shaders, built for any 64-bit PC. It is not a full package: extract it over an existing [LarpCity](https://github.com/larpcity/larp/releases) NVIDIA install (see the release notes for the steps). No game files are included; you need your own copy of the game. You can also build it yourself ([Building from Source](#building-from-source)). For setup help, bug reports about the layer itself, and everything not listed below, go to [LarpCity](https://github.com/larpcity/larp).
+> **Downloads.** The [Releases page](../../releases) has an update zip with the fork's `larp.exe` and replacement shaders, built for any 64-bit PC. It is not a full package: see [What you need](#what-you-need) for the rest, and extract it over an existing [LarpCity](https://github.com/larpcity/larp/releases) NVIDIA install (see the release notes for the steps). No game files are included; you need your own copy of the game. You can also build it yourself ([Building from Source](#building-from-source)). For setup help, bug reports about the layer itself, and everything not listed below, go to [LarpCity](https://github.com/larpcity/larp).
 >
 > **Tested on one PC.** These changes are checked on a single Windows 11 machine (RTX 5080, Ryzen 7 5800X3D, 3440x1440; details under [What was measured](#what-was-measured)). Nothing here is tested on AMD or Intel cards, on Linux, or on 16:9 displays beyond what LarpCity already tests.
 
 Current base: LarpCity `main` at [`2ac0e640`](https://github.com/larpcity/larp/commit/2ac0e640) (2026-12-11), which includes LarpCity's v1.3.1 release line. The default branch is `larpedchimera`.
+
+## What you need
+
+The download here is an update, not a full package. It holds `larp.exe` and the `shader-replace` folder only; everything else comes from LarpCity or from you.
+
+### Needed in every case
+
+| What | Where it comes from |
+|---|---|
+| **A working LarpCity install** (the Windows NVIDIA FULL package). It supplies the launcher scripts and the runtime files this build loads from `bin\`: `D3D12\` (Microsoft's Direct3D 12 runtime), `dlss\`, `streamline\`, `fsr\` and the Visual C++ runtime DLLs. | [LarpCity releases](https://github.com/larpcity/larp/releases) |
+| **Your own copy of the game's files**, set up the way LarpCity's guide describes. | you |
+| **Windows 10 or 11, 64-bit.** | |
+| **Both parts of the update together**: `larp.exe` and `shader-replace` are built as a pair. Replace both, not one. | this fork's release zip |
+| **Visual C++ 2015-2022 x64 runtime**, only if Windows reports `MSVCP140.dll` or `VCRUNTIME140.dll` missing. | [Microsoft](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+
+The first start after the update rebuilds every pipeline. On the test system that took about 46 minutes once; later starts took about a minute.
+
+### Needed for each feature
+
+| Feature | What it needs |
+|---|---|
+| **DLSS upscaling** | An NVIDIA RTX card and `bin\dlss\nvngx_dlss.dll` (in the LarpCity package). |
+| **DLSS frame generation through Streamline** | An RTX 40 or RTX 50 card; the `bin\streamline\` folder (`sl.interposer.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `sl.common.dll`, `nvngx_dlssg.dll`); `$env:LARP_FG_BACKEND = 'streamline'` in `bin\launch.ps1`; and *Hardware-accelerated GPU scheduling* switched on in Windows' graphics settings. |
+| **Dynamic Multi Frame Generation** | Everything in the row above, an **RTX 50** card and a recent NVIDIA driver (tested with 621.47). Set the target under `F10` → **Frames**, or `fg_dynamic` in `settings.ini`. |
+| **Dynamic mode on an RTX 40** (untested) | The same, plus `$env:LARP_MFG_UNLOCKER = '1'` in `bin\launch.ps1`. If NVIDIA's software refuses the dynamic mode, the fixed multiplier is used. |
+| **Frame cap and smooth frame pacing** | Nothing extra. |
+| **Ultrawide HUD** | A 21:9 or wider display at its native resolution. |
+| **HDR** | An HDR display with HDR switched on in Windows (`Win+Alt+B`), and `$env:LARP_HDR = '1'`. |
+| **DualSense trigger effects and light bar** | A DualSense over USB or Bluetooth, and **no** `SDL3.dll` in `bin\` (they are sent by larp's own reader, which runs only without it). |
+| **Other controllers** (Switch Pro, 8BitDo, generic pads) | `SDL3.dll` in `bin\`, from the [SDL releases](https://github.com/libsdl-org/SDL/releases). Optional; Xbox pads and DualSense work without it. |
+| **Keep-awake, raw mouse thread, shadow-caster retention** | Nothing extra; on by default. |
 
 ## What this fork adds
 
