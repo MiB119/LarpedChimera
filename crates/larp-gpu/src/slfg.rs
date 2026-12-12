@@ -1091,13 +1091,6 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
     (swapchain_buffers as usize).saturating_add(2)
 }
 
-/// Whether the dynamic mode is tried: where DLSS-G reports it, and on an RTX 40
-/// with the frame generation unlocker asked for (`LARP_MFG_UNLOCKER`), where
-/// DLSS-G does not report it but may take it once its gate is patched.
-fn dynamic_tried(reported: bool, unlocker: bool, ada: bool) -> bool {
-    reported || (unlocker && ada)
-}
-
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1116,16 +1109,14 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        // Only where DLSS-G reports it (RTX 50). Forced on an RTX 40 through the unlocker,
+        // the setting was accepted but no frame was generated at all (tried on an RTX 4070
+        // Super, driver 621.47), so it is not tried there.
         let reported = code == 0 && s.is_dynamic_mfg_supported == abi::TRUE;
-        // DLSS-G reports the dynamic mode for RTX 50 only. With the unlocker asked for on an
-        // RTX 40 it is tried all the same: refused, the fixed multiplier is set as before
-        // ([`dynamic_tried`]).
-        let unlocked = dynamic_tried(reported, crate::mfg::enabled(), crate::mfg::arch() == crate::mfg::Arch::Ada);
-        state.dynamic_supported = unlocked;
+        state.dynamic_supported = reported;
         if let Some(target) = dynamic_target() {
             tracing::info!(
                 supported = reported,
-                tried_with_the_unlocker = unlocked && !reported,
                 target_fps = target,
                 "Streamline: Dynamic Multi Frame Generation asked for (LARP_FG_DYNAMIC; target 0 is the display's refresh rate)"
             );
@@ -1454,15 +1445,6 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
-    }
-
-    #[test]
-    fn the_dynamic_mode_is_tried_where_reported_and_on_an_rtx_40_with_the_unlocker() {
-        assert!(dynamic_tried(true, false, false));
-        assert!(dynamic_tried(false, true, true));
-        // Not on an RTX 40 without the unlocker, nor on older cards with it.
-        assert!(!dynamic_tried(false, false, true));
-        assert!(!dynamic_tried(false, true, false));
     }
 
     #[test]
