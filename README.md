@@ -24,6 +24,7 @@ Current base: LarpCity `main` at [`7b6c3f9f`](https://github.com/larpcity/larp/c
 | **Dynamic Multi Frame Generation.** DLSS frame generation picks its multiplier from moment to moment to reach a target frame rate, instead of a fixed 2x/3x/4x. Needs the Streamline backend, an RTX 50 card and a recent driver; elsewhere the fixed multiplier stays. | `F10` → **Frames** → *Dynamic frame generation target* (`fg_dynamic`, `LARP_FG_DYNAMIC`) |
 | **Menu rows for the frame cap and frame pacing** (see below), changeable while the game runs. | `F10` → **Frames** → *Frame cap*, *Frame pacing*, *Frame pacing hold* |
 | **Pacing lets go when a scene gets lighter.** When the map or a menu opens over the world, smooth pacing drops its limit at once instead of over several seconds. | automatic with *Frame pacing* = smooth |
+| **A controller keeps the screen awake.** Windows does not count a game controller as the user being there, so the display could go to sleep during controller-only play. While a pad is in use the display and PC are kept awake; two minutes after it is put down, Windows' own timers apply again. | automatic (`LARP_KEEP_AWAKE=0` turns it off) |
 | **A plain close request ends the game.** `WM_CLOSE` from a script or Task Manager's *End task* used to destroy the window and leave the process running. | automatic |
 
 ### From LarpCity's v1.3.1 release line
