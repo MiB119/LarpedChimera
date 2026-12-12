@@ -9,7 +9,7 @@
 
 It is a chimera in the plain sense: LarpCity's code, a number of LarpCity pull requests that are still open, a few pieces from other forks, and some work of our own. Everything stays under LarpCity's licence (GPL-3.0-or-later), and every borrowed commit keeps its author.
 
-> **Source only.** There are no releases or binaries here, and no game files. Build it yourself ([Building from Source](#building-from-source)); you need your own copy of the game. For setup help, bug reports about the layer itself, and everything not listed below, go to [LarpCity](https://github.com/larpcity/larp).
+> **Downloads.** The [Releases page](../../releases) has an update zip with the fork's `larp.exe` and replacement shaders, built for any 64-bit PC. It is not a full package: extract it over an existing [LarpCity](https://github.com/larpcity/larp/releases) NVIDIA install (see the release notes for the steps). No game files are included; you need your own copy of the game. You can also build it yourself ([Building from Source](#building-from-source)). For setup help, bug reports about the layer itself, and everything not listed below, go to [LarpCity](https://github.com/larpcity/larp).
 >
 > **Tested on one PC.** These changes are checked on a single Windows 11 machine (RTX 5080, Ryzen 7 5800X3D, 3440x1440; details under [What was measured](#what-was-measured)). Nothing here is tested on AMD or Intel cards, on Linux, or on 16:9 displays beyond what LarpCity already tests.
 
