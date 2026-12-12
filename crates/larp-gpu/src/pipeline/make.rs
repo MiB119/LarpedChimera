@@ -192,8 +192,17 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        // A depth-only pipeline (no render target: a shadow caster) is kept too, drawn
+        // before or not, under the same commit guard: a new place's shadows ask for
+        // ones no earlier run drew, and made at that draw they hold the frame or
+        // leave the caster out of a shadow map kept for many frames. After
+        // skuza-oss/vodka v0.6.0's preload of these (`LARP_KEEP_SHADOW_CASTERS=0`: not).
+        let shadow = !compute
+            && self.base.is_none()
+            && keep_shadow_casters_enabled()
+            && self.graphics.as_deref().is_some_and(GraphicsState::depth_only);
         let always_keep = compute || keep_graphics_pipelines();
-        let guarded = keep_drawn || keep_quad || world;
+        let guarded = keep_drawn || keep_quad || world || shadow;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -259,6 +268,9 @@ impl Pending {
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
+            if shadow && !keep_drawn && keep_finished && made.is_some() {
+                SHADOW_CASTERS_KEPT.fetch_add(1, Ordering::Relaxed);
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -442,6 +454,22 @@ static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Depth-only pipelines no earlier run drew that were kept once made ([`Pending::make`]).
+static SHADOW_CASTERS_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_KEEP_SHADOW_CASTERS` (on unless `0`, `off`, `false` or `no`; off in a
+/// preload run): the depth-only pipelines are kept once made, under the drawn
+/// pipelines' commit guard.
+fn keep_shadow_casters_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let on = !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_SHADOW_CASTERS").ok().as_deref());
+        tracing::info!(on, "pipelines: depth-only (shadow caster) pipelines are kept once made (LARP_KEEP_SHADOW_CASTERS=0 to disable)");
+        on
     })
 }
 
@@ -1708,6 +1736,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                        shadow_casters_kept = SHADOW_CASTERS_KEPT.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),

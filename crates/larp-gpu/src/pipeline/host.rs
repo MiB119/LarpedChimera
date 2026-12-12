@@ -46,6 +46,14 @@ unsafe impl Send for GraphicsState {}
 // SAFETY: as above.
 unsafe impl Sync for GraphicsState {}
 
+impl GraphicsState {
+    /// Whether it draws to no render target, only depth: a shadow caster
+    /// (the shadow maps' and the shadow cache's passes).
+    pub(crate) fn depth_only(&self) -> bool {
+        self.targets.NumRenderTargets == 0
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
